@@ -17,7 +17,7 @@
 
 ### Быстрая установка
 ```bash
-git clone https://github.com
+git clone https://github.com/valdersentor-oss/ps2-opl-linux-manager.git
 cd ps2-opl-linux-manager
 chmod +x install.sh
 ./install.sh
@@ -39,7 +39,7 @@ A free, open-source CLI (`ps2-opl`) and KDE GUI (`ps2-opl-gui`) tool for Linux t
 
 ### Quick Install
 ```bash
-git clone https://github.com
+git clone https://github.com/valdersentor-oss/ps2-opl-linux-manager.git
 cd ps2-opl-linux-manager
 chmod +x install.sh
 ./install.sh
