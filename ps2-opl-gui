@@ -1,0 +1,238 @@
+#!/usr/bin/env bash
+set -e
+
+CONFIG_FILE="$HOME/.config/ps2-opl-manager/config"
+[ -f "$CONFIG_FILE" ] && source "$CONFIG_FILE"
+
+WORK_DIR="${WORK_DIR:-$HOME/ps2_auto}"
+APP_LANG="${APP_LANG:-ru}"
+mkdir -p "$WORK_DIR"
+
+LANG_SEL=$(kdialog --menu "Select language / Выберите язык:" \
+    "ru" "Русский (Russian)" \
+    "en" "English" \
+    --title "PS2 OPL Manager") || exit 0
+APP_LANG="$LANG_SEL"
+
+t() {
+    if [ "$APP_LANG" == "ru" ]; then echo "$1"; else echo "$2"; fi
+}
+
+IMG_CMD=""
+if command -v magick >/dev/null 2>&1; then
+    IMG_CMD="magick"
+elif command -v convert >/dev/null 2>&1; then
+    IMG_CMD="convert"
+fi
+
+mapfile -t USB_LIST < <(lsblk -rn -o NAME,RM,TRAN,SIZE,LABEL,MOUNTPOINT | awk '$6 != "" && ($2 == "1" || $3 == "usb") {print $6 "|" $5 " (" $4 ")"}')
+
+if [ ${#USB_LIST[@]} -eq 0 ]; then
+    kdialog --error "$(t "Не найдено примонтированных USB-флешек.\nПодключите флешку и запустите снова." "No mounted USB drives found.\nConnect a USB drive and try again.")" --title "PS2 OPL Manager"
+    exit 1
+elif [ ${#USB_LIST[@]} -eq 1 ]; then
+    USB_DIR="${USB_LIST[0]%%|*}"
+else
+    MENU_ITEMS=()
+    for item in "${USB_LIST[@]}"; do
+        M_PATH="${item%%|*}"
+        M_INFO="${item#*|}"
+        MENU_ITEMS+=("$M_PATH" "$M_INFO -> $M_PATH")
+    done
+    USB_DIR=$(kdialog --menu "$(t "Выберите целевую флешку для PS2:" "Select target USB drive for PS2:")" "${MENU_ITEMS[@]}" --title "PS2 OPL Manager") || exit 0
+fi
+
+RAW_FILES=$(kdialog --getopenfilename "$WORK_DIR" "*.iso *.ISO *.chd *.CHD | $(t "Образы игр PS2 (*.iso, *.chd)" "PS2 Game Images (*.iso, *.chd)")" --multiple --separate-output --title "$(t "Выберите образ(ы) игры" "Select game image(s)")") || exit 0
+mapfile -t SELECTED_FILES <<< "$RAW_FILES"
+
+BATCH_MODE=0
+[ ${#SELECTED_FILES[@]} -gt 1 ] && BATCH_MODE=1
+
+for INPUT_FILE in "${SELECTED_FILES[@]}"; do
+    FILE_DIR="$(dirname "$INPUT_FILE")"
+    FILE_BASENAME="$(basename "$INPUT_FILE")"
+    cd "$FILE_DIR"
+
+    if [ "$BATCH_MODE" -eq 1 ]; then
+        GAME_NAME="${FILE_BASENAME%.*}"
+        CHOICE="1"
+    else
+        DEFAULT_NAME="${FILE_BASENAME%.*}"
+        GAME_NAME=$(kdialog --inputbox "$(t "Введите название игры для меню OPL (латиницей):" "Enter game title for OPL menu (ASCII):")" "$DEFAULT_NAME" --title "PS2 OPL Manager") || exit 0
+        [ -z "$GAME_NAME" ] && GAME_NAME="$DEFAULT_NAME"
+
+        CHOICE=$(kdialog --menu "$(t "Выберите вариант установки:" "Select installation mode:")" \
+            "1" "$(t "Только игра (без картинок)" "Game only (no artwork)")" \
+            "2" "$(t "Игра + обложка (COV)" "Game + Cover (COV)")" \
+            "3" "$(t "Игра + обложка (COV) + фон (BG)" "Game + Cover (COV) + Background (BG)")" \
+            --title "PS2 OPL Manager") || exit 0
+    fi
+
+    COVER_IMG=""
+    BG_IMG=""
+
+    if [ "$CHOICE" == "2" ] || [ "$CHOICE" == "3" ]; then
+        COVER_IMG=$(kdialog --getopenfilename "$FILE_DIR" "*.jpg *.jpeg *.png *.webp *.JPG *.JPEG *.PNG *.WEBP | $(t "Изображения (*.jpg, *.png, *.webp)" "Images (*.jpg, *.png, *.webp)")" --title "$(t "Выберите картинку для ОБЛОЖКИ (140x200)" "Select image for COVER (140x200)")") || exit 0
+    fi
+
+    if [ "$CHOICE" == "3" ]; then
+        BG_IMG=$(kdialog --getopenfilename "$FILE_DIR" "*.jpg *.jpeg *.png *.webp *.JPG *.JPEG *.PNG *.WEBP | $(t "Изображения (*.jpg, *.png, *.webp)" "Images (*.jpg, *.png, *.webp)")" --title "$(t "Выберите картинку для ФОНА (640x480)" "Select image for BACKGROUND (640x480)")") || exit 0
+    fi
+
+    DBUS_REF=$(kdialog --progressbar "$(t "Подготовка «$GAME_NAME»..." "Preparing '$GAME_NAME'...")" 4 --title "PS2 OPL Manager")
+    qdbus $DBUS_REF Set "" value 1 >/dev/null 2>&1 || true
+
+    TEMP_FILES=()
+    MEDIA_TYPE="DVD"
+
+    if [[ "${FILE_BASENAME,,}" == *.chd ]]; then
+        qdbus $DBUS_REF setLabelText "$(t "Распаковка CHD в ISO (подождите)..." "Extracting CHD to ISO (please wait)...")" >/dev/null 2>&1 || true
+        if [ "$(stat -c%s "$INPUT_FILE")" -le 713031680 ]; then
+            MEDIA_TYPE="CD"
+            chdman extractcd -i "$INPUT_FILE" -o "temp_cd.cue" -ob "temp_cd.bin"
+            bchunk "temp_cd.bin" "temp_cd.cue" "temp_cd_out"
+            ISO_FILE=$(ls temp_cd_out*.iso temp_cd_out*.ugh 2>/dev/null | head -n 1)
+            TEMP_FILES+=("temp_cd.cue" "temp_cd.bin" "$ISO_FILE")
+        else
+            ISO_FILE="temp_game.iso"
+            chdman extractdvd -i "$INPUT_FILE" -o "$ISO_FILE"
+            TEMP_FILES+=("$ISO_FILE")
+        fi
+    else
+        ISO_FILE="$INPUT_FILE"
+        [ "$(stat -c%s "$ISO_FILE")" -le $((715 * 1024 * 1024)) ] && MEDIA_TYPE="CD"
+    fi
+
+    FILE_SIZE=$(stat -c%s "$ISO_FILE")
+    FREE_BYTES=$(df -B1 --output=avail "$USB_DIR" | tail -n 1 | tr -d ' ')
+    if [ "$FREE_BYTES" -le "$((FILE_SIZE + 10485760))" ]; then
+        qdbus $DBUS_REF close >/dev/null 2>&1 || true
+        for tf in "${TEMP_FILES[@]}"; do rm -f "$FILE_DIR/$tf"; done
+        kdialog --error "$(t "Недостаточно свободного места на флешке $USB_DIR!" "Not enough free space on $USB_DIR!")" --title "PS2 OPL Manager"
+        exit 1
+    fi
+
+    GAME_ID=$(strings "$ISO_FILE" | grep -oE '[A-Z]{4}_[0-9]{3}\.[0-9]{2}' | head -n 1)
+    if [ -z "$GAME_ID" ]; then
+        qdbus $DBUS_REF close >/dev/null 2>&1 || true
+        GAME_ID=$(kdialog --inputbox "$(t "Не удалось определить ID автоматически. Введите вручную (например SLUS_216.21):" "Could not auto-detect Game ID. Enter manually (e.g. SLUS_216.21):")" "" --title "PS2 OPL Manager") || exit 1
+        DBUS_REF=$(kdialog --progressbar "$(t "Запись на флешку..." "Writing to USB...")" 4 --title "PS2 OPL Manager")
+    fi
+
+    qdbus $DBUS_REF Set "" value 2 >/dev/null 2>&1 || true
+    qdbus $DBUS_REF setLabelText "$(t "Запись «$GAME_NAME» [$GAME_ID] на флешку..." "Writing '$GAME_NAME' [$GAME_ID] to USB...")" >/dev/null 2>&1 || true
+    MAX_FAT32=$((4 * 1024 * 1024 * 1024 - 1))
+
+    if [ "$FILE_SIZE" -le "$MAX_FAT32" ]; then
+        mkdir -p "$USB_DIR/$MEDIA_TYPE"
+        SAFE_NAME=$(echo "$GAME_NAME" | tr -cd '[:alnum:] ._-')
+        TARGET_ISO="$USB_DIR/$MEDIA_TYPE/${GAME_ID}.${SAFE_NAME}.iso"
+        cp "$ISO_FILE" "$TARGET_ISO"
+        if [ ! -s "$TARGET_ISO" ] || [ "$(stat -c%s "$TARGET_ISO")" -ne "$FILE_SIZE" ]; then
+            qdbus $DBUS_REF close >/dev/null 2>&1 || true
+            for tf in "${TEMP_FILES[@]}"; do rm -f "$FILE_DIR/$tf"; done
+            kdialog --error "$(t "Ошибка копирования! Исходники сохранены." "Copy error! Source files kept.")" --title "PS2 OPL Manager"
+            exit 1
+        fi
+    else
+        python3 - "$ISO_FILE" "$USB_DIR" "$GAME_NAME" "$GAME_ID" "$MEDIA_TYPE" << 'PYEOF'
+import os, sys, struct
+
+iso_path, usb_dir, game_name, game_id, media_type = sys.argv[1:6]
+
+def opl_crc32(name):
+    crc = 0
+    table = [0] * 256
+    for i in range(256):
+        c = i << 24
+        for _ in range(8):
+            c = ((c << 1) ^ 0x04C11DB7) if (c & 0x80000000) else (c << 1)
+        table[i] = c & 0xFFFFFFFF
+    data = name.encode("ascii", errors="replace") + b"\x00"
+    for b in data:
+        crc = (table[((crc >> 24) ^ b) & 0xFF] ^ (crc << 8)) & 0xFFFFFFFF
+    return f"{crc:08X}"
+
+clean_name = game_name.encode("ascii", errors="ignore").decode("ascii")[:32]
+crc_hex = opl_crc32(clean_name)
+chunk_size = 1024 * 1024 * 1024
+total_size = os.path.getsize(iso_path)
+parts = (total_size + chunk_size - 1) // chunk_size
+
+for fn in os.listdir(usb_dir):
+    if fn.startswith("ul.") and f".{game_id}." in fn:
+        os.remove(os.path.join(usb_dir, fn))
+
+with open(iso_path, "rb") as f:
+    for idx in range(parts):
+        part_name = f"ul.{crc_hex}.{game_id}.{idx:02d}"
+        out_path = os.path.join(usb_dir, part_name)
+        with open(out_path, "wb") as out:
+            remaining = chunk_size
+            while remaining > 0:
+                buf = f.read(min(8 * 1024 * 1024, remaining))
+                if not buf:
+                    break
+                out.write(buf)
+                remaining -= len(buf)
+
+name_bytes = clean_name.encode("ascii").ljust(32, b"\x00")
+id_bytes = f"ul.{game_id}".encode("ascii").ljust(15, b"\x00")
+media_byte = b"\x12" if media_type == "CD" else b"\x14"
+new_entry = name_bytes + id_bytes + struct.pack("BB", parts, ord(media_byte)) + (b"\x00" * 15)
+
+ul_cfg_path = os.path.join(usb_dir, "ul.cfg")
+existing_entries = []
+if os.path.exists(ul_cfg_path):
+    with open(ul_cfg_path, "rb") as cfg:
+        while True:
+            rec = cfg.read(64)
+            if len(rec) < 64:
+                break
+            rec_id = rec[32:47].split(b"\x00")[0].decode("ascii", errors="ignore")
+            if rec_id != f"ul.{game_id}":
+                existing_entries.append(rec)
+
+with open(ul_cfg_path, "wb") as cfg:
+    for rec in existing_entries:
+        cfg.write(rec)
+    cfg.write(new_entry)
+PYEOF
+
+        if [ ! -s "$USB_DIR/ul.cfg" ] || ! ls "$USB_DIR"/ul.*."$GAME_ID".00 >/dev/null 2>&1; then
+            qdbus $DBUS_REF close >/dev/null 2>&1 || true
+            for tf in "${TEMP_FILES[@]}"; do rm -f "$FILE_DIR/$tf"; done
+            kdialog --error "$(t "Ошибка нарезки! Исходники сохранены." "Splitting error! Source files kept.")" --title "PS2 OPL Manager"
+            exit 1
+        fi
+    fi
+
+    qdbus $DBUS_REF Set "" value 3 >/dev/null 2>&1 || true
+    qdbus $DBUS_REF setLabelText "$(t "Обработка обложки и синхронизация..." "Processing artwork and syncing...")" >/dev/null 2>&1 || true
+    mkdir -p "$USB_DIR/ART"
+
+    if [ -n "$COVER_IMG" ] && [ -n "$IMG_CMD" ]; then
+        "$IMG_CMD" "$COVER_IMG" -resize 140x200! "$USB_DIR/ART/${GAME_ID}_COV.jpg"
+    fi
+    if [ -n "$BG_IMG" ] && [ -n "$IMG_CMD" ]; then
+        "$IMG_CMD" "$BG_IMG" -resize 640x480! "$USB_DIR/ART/${GAME_ID}_BG.jpg"
+    fi
+
+    sync
+    qdbus $DBUS_REF Set "" value 4 >/dev/null 2>&1 || true
+
+    for tf in "${TEMP_FILES[@]}"; do rm -f "$FILE_DIR/$tf"; done
+    if [ "$FILE_DIR" == "$WORK_DIR" ]; then
+        rm -f "$INPUT_FILE"
+        [ -n "$COVER_IMG" ] && [ "$(dirname "$COVER_IMG")" == "$WORK_DIR" ] && rm -f "$COVER_IMG"
+        [ -n "$BG_IMG" ] && [ "$(dirname "$BG_IMG")" == "$WORK_DIR" ] && rm -f "$BG_IMG"
+    fi
+
+    qdbus $DBUS_REF close >/dev/null 2>&1 || true
+done
+
+if kdialog --yesno "$(t "Готово! Все выбранные игры успешно установлены.\n\nБезопасно извлечь флешку сейчас?" "Done! All selected games have been installed.\n\nSafely eject USB drive now?")" --title "PS2 OPL Manager"; then
+    DEV=$(findmnt -n -o SOURCE "$USB_DIR")
+    udisksctl unmount -b "$DEV"
+    kdialog --passivepopup "$(t "Флешка безопасно извлечена!" "USB drive safely unmounted!")" 4 --title "PS2 OPL Manager"
+fi

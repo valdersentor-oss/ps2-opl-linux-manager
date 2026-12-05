@@ -1,0 +1,302 @@
+#!/usr/bin/env bash
+set -e
+
+CONFIG_FILE="$HOME/.config/ps2-opl-manager/config"
+[ -f "$CONFIG_FILE" ] && source "$CONFIG_FILE"
+
+WORK_DIR="${WORK_DIR:-$HOME/ps2_auto}"
+APP_LANG="${APP_LANG:-ru}"
+
+mkdir -p "$WORK_DIR"
+cd "$WORK_DIR"
+
+echo "=========================================="
+echo "         PS2 OPL Linux Manager"
+echo "=========================================="
+echo "Language / Язык: [1] Русский  [2] English"
+read -p "Enter = default ($APP_LANG) / Выбор [1-2]: " L_SEL
+[ "$L_SEL" == "1" ] && APP_LANG="ru"
+[ "$L_SEL" == "2" ] && APP_LANG="en"
+
+msg() {
+    if [ "$APP_LANG" == "ru" ]; then echo -e "$1"; else echo -e "$2"; fi
+}
+
+IMG_CMD=""
+if command -v magick >/dev/null 2>&1; then
+    IMG_CMD="magick"
+elif command -v convert >/dev/null 2>&1; then
+    IMG_CMD="convert"
+fi
+
+mapfile -t USB_LIST < <(lsblk -rn -o NAME,RM,TRAN,SIZE,LABEL,MOUNTPOINT | awk '$6 != "" && ($2 == "1" || $3 == "usb") {print $6 "|" $5 " (" $4 ")"}')
+
+if [ ${#USB_LIST[@]} -eq 0 ]; then
+    msg "Ошибка: Не найдено примонтированных USB-флешек." "Error: No mounted USB drives found."
+    exit 1
+elif [ ${#USB_LIST[@]} -eq 1 ]; then
+    USB_DIR="${USB_LIST[0]%%|*}"
+    USB_INFO="${USB_LIST[0]#*|}"
+    msg "Найдена флешка: $USB_INFO -> $USB_DIR" "USB drive found: $USB_INFO -> $USB_DIR"
+else
+    msg "Найдено несколько флешек, выберите нужную:" "Multiple USB drives found, select target:"
+    DISPLAY_LIST=()
+    for item in "${USB_LIST[@]}"; do
+        DISPLAY_LIST+=("${item#*|} -> ${item%%|*}")
+    done
+    select choice in "${DISPLAY_LIST[@]}"; do
+        if [ -n "$choice" ]; then
+            USB_DIR="${choice##*-> }"
+            break
+        fi
+    done
+fi
+
+shopt -s nullglob
+IMAGES_DISC=(*.iso *.ISO *.chd *.CHD)
+
+if [ ${#IMAGES_DISC[@]} -eq 0 ]; then
+    msg "В папке $WORK_DIR не найдено .iso или .chd файлов!" "No .iso or .chd files found in $WORK_DIR!"
+    exit 1
+fi
+
+SELECTED_FILES=()
+if [ ${#IMAGES_DISC[@]} -eq 1 ]; then
+    SELECTED_FILES=("${IMAGES_DISC[0]}")
+    msg "Найден образ: ${SELECTED_FILES[0]}" "Image found: ${SELECTED_FILES[0]}"
+else
+    msg "Найдено образов: ${#IMAGES_DISC[@]}. Выберите игру или [ALL] для пакетной установки всех:" "Found ${#IMAGES_DISC[@]} images. Select one or [ALL] to install all:"
+    OPTIONS=("ALL (Установить все / Install all)" "${IMAGES_DISC[@]}")
+    select f in "${OPTIONS[@]}"; do
+        if [ -n "$f" ]; then
+            if [[ "$f" == ALL* ]]; then
+                SELECTED_FILES=("${IMAGES_DISC[@]}")
+            else
+                SELECTED_FILES=("$f")
+            fi
+            break
+        fi
+    done
+fi
+
+for INPUT_FILE in "${SELECTED_FILES[@]}"; do
+    echo ""
+    echo "------------------------------------------"
+    msg "Обработка файла: $INPUT_FILE" "Processing file: $INPUT_FILE"
+
+    if [ ${#SELECTED_FILES[@]} -gt 1 ]; then
+        GAME_NAME="${INPUT_FILE%.*}"
+        CHOICE="1"
+    else
+        if [ "$APP_LANG" == "ru" ]; then
+            read -p "Введите название игры для OPL (Enter = ${INPUT_FILE%.*}): " GAME_NAME
+        else
+            read -p "Enter game title for OPL (Enter = ${INPUT_FILE%.*}): " GAME_NAME
+        fi
+        [ -z "$GAME_NAME" ] && GAME_NAME="${INPUT_FILE%.*}"
+
+        echo ""
+        if [ "$APP_LANG" == "ru" ]; then
+            echo "Выберите вариант установки:"
+            echo "  1) Только игра (без картинок)"
+            echo "  2) Игра + обложка (COV)"
+            echo "  3) Игра + обложка (COV) + фон (BG)"
+            read -p "Ваш выбор [1-3]: " CHOICE
+        else
+            echo "Select installation mode:"
+            echo "  1) Game only (no artwork)"
+            echo "  2) Game + Cover (COV)"
+            echo "  3) Game + Cover (COV) + Background (BG)"
+            read -p "Your choice [1-3]: " CHOICE
+        fi
+    fi
+
+    COVER_IMG=""
+    BG_IMG=""
+    PICTURES=(*.jpg *.jpeg *.png *.webp *.JPG *.JPEG *.PNG *.WEBP)
+
+    if [ "$CHOICE" == "2" ] || [ "$CHOICE" == "3" ]; then
+        if [ ${#PICTURES[@]} -eq 0 ]; then
+            msg "Картинки не найдены, продолжаем без обложки." "No images found, skipping cover."
+        else
+            msg "Выберите картинку для ОБЛОЖКИ (140x200):" "Select image for COVER (140x200):"
+            select img in "${PICTURES[@]}"; do
+                [ -n "$img" ] && { COVER_IMG="$img"; break; }
+            done
+        fi
+    fi
+
+    if [ "$CHOICE" == "3" ]; then
+        if [ ${#PICTURES[@]} -eq 0 ]; then
+            msg "Картинки не найдены, фон пропущен." "No images found, skipping background."
+        else
+            msg "Выберите картинку для ФОНА (640x480):" "Select image for BACKGROUND (640x480):"
+            select img in "${PICTURES[@]}"; do
+                [ -n "$img" ] && { BG_IMG="$img"; break; }
+            done
+        fi
+    fi
+
+    TEMP_FILES=()
+    MEDIA_TYPE="DVD"
+
+    if [[ "${INPUT_FILE,,}" == *.chd ]]; then
+        if ! command -v chdman >/dev/null 2>&1; then
+            msg "ОШИБКА: Утилита chdman не найдена!" "ERROR: chdman not found!"
+            exit 1
+        fi
+        if [ "$(stat -c%s "$INPUT_FILE")" -le 713031680 ]; then
+            MEDIA_TYPE="CD"
+            msg "==> Обнаружен CD-диск PS2. Конвертируем в ISO..." "==> PS2 CD image detected. Converting to ISO..."
+            chdman extractcd -i "$INPUT_FILE" -o "temp_cd.cue" -ob "temp_cd.bin"
+            bchunk "temp_cd.bin" "temp_cd.cue" "temp_cd_out"
+            ISO_FILE=$(ls temp_cd_out*.iso temp_cd_out*.ugh 2>/dev/null | head -n 1)
+            TEMP_FILES+=("temp_cd.cue" "temp_cd.bin" "$ISO_FILE")
+        else
+            msg "==> Обнаружен DVD-диск PS2. Извлекаем в ISO..." "==> PS2 DVD image detected. Extracting to ISO..."
+            ISO_FILE="temp_game.iso"
+            chdman extractdvd -i "$INPUT_FILE" -o "$ISO_FILE"
+            TEMP_FILES+=("$ISO_FILE")
+        fi
+    else
+        ISO_FILE="$INPUT_FILE"
+        [ "$(stat -c%s "$ISO_FILE")" -le $((715 * 1024 * 1024)) ] && MEDIA_TYPE="CD"
+    fi
+
+    FILE_SIZE=$(stat -c%s "$ISO_FILE")
+    FREE_BYTES=$(df -B1 --output=avail "$USB_DIR" | tail -n 1 | tr -d ' ')
+    if [ "$FREE_BYTES" -le "$((FILE_SIZE + 10485760))" ]; then
+        msg "ОШИБКА: Недостаточно места на флешке $USB_DIR!" "ERROR: Not enough free space on $USB_DIR!"
+        for tf in "${TEMP_FILES[@]}"; do rm -f "$WORK_DIR/$tf"; done
+        exit 1
+    fi
+
+    GAME_ID=$(strings "$ISO_FILE" | grep -oE '[A-Z]{4}_[0-9]{3}\.[0-9]{2}' | head -n 1)
+    if [ -z "$GAME_ID" ]; then
+        if [ "$APP_LANG" == "ru" ]; then
+            read -p "Не удалось определить ID. Введите вручную (например SLUS_216.21): " GAME_ID
+        else
+            read -p "Could not auto-detect Game ID. Enter manually (e.g. SLUS_216.21): " GAME_ID
+        fi
+    fi
+
+    msg "==> Записываем: $GAME_NAME [$GAME_ID] ($MEDIA_TYPE)..." "==> Installing: $GAME_NAME [$GAME_ID] ($MEDIA_TYPE)..."
+    MAX_FAT32=$((4 * 1024 * 1024 * 1024 - 1))
+
+    if [ "$FILE_SIZE" -le "$MAX_FAT32" ]; then
+        mkdir -p "$USB_DIR/$MEDIA_TYPE"
+        SAFE_NAME=$(echo "$GAME_NAME" | tr -cd '[:alnum:] ._-')
+        TARGET_ISO="$USB_DIR/$MEDIA_TYPE/${GAME_ID}.${SAFE_NAME}.iso"
+        cp -v "$ISO_FILE" "$TARGET_ISO"
+        if [ ! -s "$TARGET_ISO" ] || [ "$(stat -c%s "$TARGET_ISO")" -ne "$FILE_SIZE" ]; then
+            msg "ОШИБКА копирования! Исходники сохранены." "ERROR copying file! Source files kept."
+            for tf in "${TEMP_FILES[@]}"; do rm -f "$WORK_DIR/$tf"; done
+            exit 1
+        fi
+    else
+        msg "==> Образ > 4 ГБ. Нарезаем нативным движком OPL (по 1 ГБ)..." "==> Image > 4 GB. Splitting with native OPL engine (1 GB chunks)..."
+        python3 - "$ISO_FILE" "$USB_DIR" "$GAME_NAME" "$GAME_ID" "$MEDIA_TYPE" << 'PYEOF'
+import os, sys, struct
+
+iso_path, usb_dir, game_name, game_id, media_type = sys.argv[1:6]
+
+def opl_crc32(name):
+    crc = 0
+    table = [0] * 256
+    for i in range(256):
+        c = i << 24
+        for _ in range(8):
+            c = ((c << 1) ^ 0x04C11DB7) if (c & 0x80000000) else (c << 1)
+        table[i] = c & 0xFFFFFFFF
+    data = name.encode("ascii", errors="replace") + b"\x00"
+    for b in data:
+        crc = (table[((crc >> 24) ^ b) & 0xFF] ^ (crc << 8)) & 0xFFFFFFFF
+    return f"{crc:08X}"
+
+clean_name = game_name.encode("ascii", errors="ignore").decode("ascii")[:32]
+crc_hex = opl_crc32(clean_name)
+chunk_size = 1024 * 1024 * 1024
+total_size = os.path.getsize(iso_path)
+parts = (total_size + chunk_size - 1) // chunk_size
+
+for fn in os.listdir(usb_dir):
+    if fn.startswith("ul.") and f".{game_id}." in fn:
+        os.remove(os.path.join(usb_dir, fn))
+
+with open(iso_path, "rb") as f:
+    for idx in range(parts):
+        part_name = f"ul.{crc_hex}.{game_id}.{idx:02d}"
+        out_path = os.path.join(usb_dir, part_name)
+        print(f"   -> {idx+1}/{parts}: {part_name}")
+        with open(out_path, "wb") as out:
+            remaining = chunk_size
+            while remaining > 0:
+                buf = f.read(min(8 * 1024 * 1024, remaining))
+                if not buf:
+                    break
+                out.write(buf)
+                remaining -= len(buf)
+
+name_bytes = clean_name.encode("ascii").ljust(32, b"\x00")
+id_bytes = f"ul.{game_id}".encode("ascii").ljust(15, b"\x00")
+media_byte = b"\x12" if media_type == "CD" else b"\x14"
+new_entry = name_bytes + id_bytes + struct.pack("BB", parts, ord(media_byte)) + (b"\x00" * 15)
+
+ul_cfg_path = os.path.join(usb_dir, "ul.cfg")
+existing_entries = []
+if os.path.exists(ul_cfg_path):
+    with open(ul_cfg_path, "rb") as cfg:
+        while True:
+            rec = cfg.read(64)
+            if len(rec) < 64:
+                break
+            rec_id = rec[32:47].split(b"\x00")[0].decode("ascii", errors="ignore")
+            if rec_id != f"ul.{game_id}":
+                existing_entries.append(rec)
+
+with open(ul_cfg_path, "wb") as cfg:
+    for rec in existing_entries:
+        cfg.write(rec)
+    cfg.write(new_entry)
+PYEOF
+
+        if [ ! -s "$USB_DIR/ul.cfg" ] || ! ls "$USB_DIR"/ul.*."$GAME_ID".00 >/dev/null 2>&1; then
+            msg "ОШИБКА нарезки! Исходники сохранены." "ERROR splitting image! Source files kept."
+            for tf in "${TEMP_FILES[@]}"; do rm -f "$WORK_DIR/$tf"; done
+            exit 1
+        fi
+    fi
+
+    mkdir -p "$USB_DIR/ART"
+    if [ -n "$COVER_IMG" ] && [ -n "$IMG_CMD" ]; then
+        TARGET_COV="$USB_DIR/ART/${GAME_ID}_COV.jpg"
+        "$IMG_CMD" "$COVER_IMG" -resize 140x200! "$TARGET_COV"
+        [ -s "$TARGET_COV" ] || { msg "ОШИБКА обложки!" "ERROR creating cover!"; exit 1; }
+    fi
+    if [ -n "$BG_IMG" ] && [ -n "$IMG_CMD" ]; then
+        TARGET_BG="$USB_DIR/ART/${GAME_ID}_BG.jpg"
+        "$IMG_CMD" "$BG_IMG" -resize 640x480! "$TARGET_BG"
+        [ -s "$TARGET_BG" ] || { msg "ОШИБКА фона!" "ERROR creating background!"; exit 1; }
+    fi
+
+    sync
+    rm -f "$WORK_DIR/$INPUT_FILE"
+    for tf in "${TEMP_FILES[@]}"; do rm -f "$WORK_DIR/$tf"; done
+    [ -n "$COVER_IMG" ] && rm -f "$WORK_DIR/$COVER_IMG"
+    [ -n "$BG_IMG" ] && rm -f "$WORK_DIR/$BG_IMG"
+
+    msg "ГОТОВО: «$GAME_NAME» установлена!" "DONE: '$GAME_NAME' installed!"
+done
+
+echo ""
+if [ "$APP_LANG" == "ru" ]; then
+    read -p "Безопасно извлечь флешку сейчас? [y/N]: " EJECT
+else
+    read -p "Safely eject USB drive now? [y/N]: " EJECT
+fi
+
+if [[ "$EJECT" =~ ^[YyДд]$ ]]; then
+    DEV=$(findmnt -n -o SOURCE "$USB_DIR")
+    udisksctl unmount -b "$DEV"
+    msg "Флешку можно вытаскивать!" "USB drive safely unmounted!"
+fi
