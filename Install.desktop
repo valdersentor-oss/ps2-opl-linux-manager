@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=Install PS2 OPL Manager
+Name[ru]=Установить PS2 OPL Менеджер
+Exec=bash -c 'cd "$(dirname "$1")" && chmod +x install.sh && ./install.sh; echo ""; read -p "Press Enter to close..."' _ %k
+Icon=system-software-install
+Terminal=true
+Type=Application
